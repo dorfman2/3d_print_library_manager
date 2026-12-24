@@ -56,6 +56,41 @@ async function api(path, options = {}) {
   }
 }
 
+/**
+ * Show a short message at the bottom of the screen.
+ * @param {string} message - Text to show
+ * @param {boolean} isError - Style as an error
+ */
+function showToast(message, isError = false) {
+  const toast = document.createElement('div');
+  toast.className = isError ? 'toast toast--error' : 'toast';
+  toast.textContent = message;
+  document.body.appendChild(toast);
+  setTimeout(() => toast.remove(), 5000);
+}
+
+/**
+ * Run Open or Reveal on the server and tell the user when it fails.
+ * Before this, a stale path failed silently and the button looked broken.
+ * @param {string} action - 'open' or 'reveal'
+ * @param {object} file - File record with id and filename
+ */
+async function fileAction(action, file) {
+  try {
+    const resp = await fetch(`/api/${action}/${file.id}`, { method: 'POST' });
+    if (resp.ok) return;
+    const err = await resp.json().catch(() => ({}));
+    logger.error('File action failed', { action, fileId: file.id, status: resp.status, error: err });
+    const reason = resp.status === 404
+      ? 'the file has moved or been deleted. Run Rescan to refresh the library'
+      : (err.error || `server error ${resp.status}`);
+    showToast(`Could not ${action} ${file.filename}: ${reason}.`, true);
+  } catch (e) {
+    logger.error('File action request failed', { action, fileId: file.id, error: e.message });
+    showToast(`Could not ${action} ${file.filename}: the server is not responding.`, true);
+  }
+}
+
 async function fetchCategories() {
   const data = await api('/api/categories');
   if (data) state.categories = data;
@@ -577,7 +612,7 @@ function createFileCard(file, folder) {
   openBtn.textContent = 'Open';
   openBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    api(`/api/open/${file.id}`, { method: 'POST' });
+    fileAction('open', file);
   });
   actions.appendChild(openBtn);
 
@@ -585,7 +620,7 @@ function createFileCard(file, folder) {
   revealBtn.textContent = 'Reveal';
   revealBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    api(`/api/reveal/${file.id}`, { method: 'POST' });
+    fileAction('reveal', file);
   });
   actions.appendChild(revealBtn);
 

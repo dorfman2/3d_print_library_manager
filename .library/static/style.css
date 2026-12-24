@@ -915,3 +915,26 @@ body {
 .btn-icon.btn-delete:hover {
   background: #fdeaea;
 }
+
+/* ---------------------------------------------------------------------------
+   Toast (Open/Reveal failures)
+   --------------------------------------------------------------------------- */
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  max-width: min(560px, 90vw);
+  padding: 10px 16px;
+  border-radius: var(--radius);
+  background: var(--text);
+  color: var(--surface);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+  z-index: 1000;
+}
+
+.toast--error {
+  background: var(--danger);
+  color: #ffffff;
+}
