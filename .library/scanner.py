@@ -47,6 +47,12 @@ IGNORED_EXTENSIONS: set[str] = {
 # Regex to match category folder names (e.g. "0 - Calibration", "6 - Work Fixtures and Tooling")
 CATEGORY_PATTERN: re.Pattern[str] = re.compile(r"^\d+ - .+")
 
+# Catch-all category folder; scanned even though it has no number prefix
+UNCATEGORIZED: str = "Uncategorized"
+
+# Name of the synthetic folder holding a container's own loose files
+LOOSE_FILES: str = "(Loose Files)"
+
 SCHEMA_SQL: str = """
 CREATE TABLE IF NOT EXISTS folders (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -276,7 +282,8 @@ def discover_categories() -> list[tuple[str, Path]]:
     """
     Find all top-level category directories matching the numbered pattern.
 
-    Scans BASE_DIR for directories matching ``^\\d+ - .+`` pattern.
+    Scans BASE_DIR for directories matching ``^\\d+ - .+`` plus the
+    ``Uncategorized`` folder.
 
     Returns
     -------
@@ -286,7 +293,11 @@ def discover_categories() -> list[tuple[str, Path]]:
     categories: list[tuple[str, Path]] = []
     try:
         for entry in sorted(BASE_DIR.iterdir()):
-            if entry.is_dir() and CATEGORY_PATTERN.match(entry.name):
+            if not entry.is_dir():
+                continue
+            # Uncategorized has no number prefix but holds real projects;
+            # without it every unsorted file was invisible in the browser.
+            if CATEGORY_PATTERN.match(entry.name) or entry.name == UNCATEGORIZED:
                 categories.append((entry.name, entry))
     except PermissionError:
         logger.error("Permission denied accessing base directory %s", BASE_DIR)
@@ -361,6 +372,22 @@ def classify_folder(directory: Path) -> tuple[bool, bool]:
     return False, has_child_content
 
 
+def _has_child_content(directory: Path) -> bool:
+    """True when a non-asset, non-skipped sub-folder holds printable files."""
+    try:
+        for entry in directory.iterdir():
+            if (
+                entry.is_dir()
+                and not is_asset_dir(entry)
+                and entry.name.lower() not in SKIP_DIRS
+                and classify_folder(entry)[1]
+            ):
+                return True
+    except PermissionError:
+        logger.warning("Permission denied accessing %s", directory)
+    return False
+
+
 def scan_folders(conn: sqlite3.Connection) -> dict[str, int]:
     """
     Walk the filesystem and populate the folders table.
@@ -432,6 +459,17 @@ def scan_folders(conn: sqlite3.Connection) -> dict[str, int]:
         for subdir in subdirs:
             _walk_folder(conn, subdir, category_name, None, folder_ids, now)
 
+    # Folders this scan did not reach were moved, renamed or deleted. Hide
+    # them so the browser stops showing cards that lead nowhere.
+    seen = set(folder_ids)
+    for row in conn.execute("SELECT id, path, status FROM folders").fetchall():
+        new_status = "ok" if row["path"] in seen else "missing"
+        if row["status"] != new_status:
+            conn.execute(
+                "UPDATE folders SET status = ? WHERE id = ?",
+                (new_status, row["id"]),
+            )
+
     conn.commit()
     logger.info("Scanned %d folders total", len(folder_ids))
     return folder_ids
@@ -469,6 +507,15 @@ def _walk_folder(
     if not has_content:
         return
 
+    # A folder with its own files AND sub-folders with files used to be a
+    # leaf, so everything in its sub-folders was never indexed. Make it a
+    # container instead: its own files go in a "(Loose Files)" child and each
+    # sub-folder becomes a child folder.
+    has_loose_files = False
+    if is_leaf and _has_child_content(directory):
+        is_leaf = False
+        has_loose_files = True
+
     raw_name = directory.name
     display_name = clean_display_name(raw_name)
     folder_path = str(directory)
@@ -503,6 +550,35 @@ def _walk_folder(
             return
 
     folder_ids[folder_path] = folder_id
+
+    # INSERT OR IGNORE keeps an older row as it was; refresh the fields that
+    # depend on where the folder now sits and what it now holds.
+    conn.execute(
+        """UPDATE folders SET is_leaf = ?, parent_id = ?, category = ?,
+           status = 'ok', updated_at = ? WHERE id = ?""",
+        (1 if is_leaf else 0, parent_id, category, now, folder_id),
+    )
+
+    if has_loose_files:
+        synthetic_path = str(directory / LOOSE_FILES)
+        conn.execute(
+            """INSERT OR IGNORE INTO folders
+               (path, name, raw_name, category, parent_id, is_leaf,
+                is_synthetic, status, notes, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 1, 1, 'ok', '', ?, ?)""",
+            (synthetic_path, LOOSE_FILES, LOOSE_FILES, category, folder_id,
+             now, now),
+        )
+        row = conn.execute(
+            "SELECT id FROM folders WHERE path = ?", (synthetic_path,)
+        ).fetchone()
+        if row:
+            # Re-parent in case an older scan stored it elsewhere
+            conn.execute(
+                "UPDATE folders SET parent_id = ?, is_leaf = 1 WHERE id = ?",
+                (folder_id, row["id"]),
+            )
+            folder_ids[synthetic_path] = row["id"]
 
     # If container, recurse into non-asset subdirectories
     if not is_leaf:
@@ -663,55 +739,55 @@ def scan_files(
         if ext == "3mf":
             thumbnail = extract_3mf_preview(file_path, content_hash)
 
-            if existing:
-                # File changed — update
-                # Delete old thumbnail if hash changed
-                old_hash = existing["content_hash"]
-                if old_hash:
-                    old_thumb_path = THUMBNAILS_DIR / f"{old_hash}.png"
-                    if old_thumb_path.exists():
-                        old_thumb_path.unlink()
+        if existing:
+            # File changed — update
+            # Delete old thumbnail if hash changed
+            old_hash = existing["content_hash"]
+            if old_hash:
+                old_thumb_path = THUMBNAILS_DIR / f"{old_hash}.png"
+                if old_thumb_path.exists():
+                    old_thumb_path.unlink()
 
-                conn.execute(
-                    """UPDATE files SET
-                       filename = ?, format = ?, size_bytes = ?,
-                       modified_at = ?, content_hash = ?, thumbnail = ?,
-                       status = 'ok'
-                       WHERE id = ?""",
-                    (
-                        file_path.name,
-                        ext,
-                        size_bytes,
-                        modified_at,
-                        content_hash,
-                        thumbnail,
-                        existing["id"],
-                    ),
-                )
-            else:
-                # New file — insert
-                conn.execute(
-                    """INSERT INTO files
-                       (folder_id, path, filename, format, size_bytes,
-                        modified_at, content_hash, thumbnail, status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ok')""",
-                    (
-                        folder_id,
-                        str(file_path),
-                        file_path.name,
-                        ext,
-                        size_bytes,
-                        modified_at,
-                        content_hash,
-                        thumbnail,
-                    ),
-                )
+            conn.execute(
+                """UPDATE files SET
+                   filename = ?, format = ?, size_bytes = ?,
+                   modified_at = ?, content_hash = ?, thumbnail = ?,
+                   status = 'ok'
+                   WHERE id = ?""",
+                (
+                    file_path.name,
+                    ext,
+                    size_bytes,
+                    modified_at,
+                    content_hash,
+                    thumbnail,
+                    existing["id"],
+                ),
+            )
+        else:
+            # New file — insert
+            conn.execute(
+                """INSERT INTO files
+                   (folder_id, path, filename, format, size_bytes,
+                    modified_at, content_hash, thumbnail, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ok')""",
+                (
+                    folder_id,
+                    str(file_path),
+                    file_path.name,
+                    ext,
+                    size_bytes,
+                    modified_at,
+                    content_hash,
+                    thumbnail,
+                ),
+            )
 
-            total_files += 1
+        total_files += 1
 
-            # Update progress every 20 files
-            if scan_id and processed_count % 20 == 0:
-                update_scan_status(conn, scan_id, processed=processed_count)
+        # Update progress every 20 files
+        if scan_id and processed_count % 20 == 0:
+            update_scan_status(conn, scan_id, processed=processed_count)
 
     # Final progress update
     if scan_id:

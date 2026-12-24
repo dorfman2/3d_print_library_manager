@@ -218,6 +218,7 @@ def api_categories():
         rows = conn.execute(
             """SELECT category as name, COUNT(*) as count
                FROM folders
+               WHERE status = 'ok'
                GROUP BY category
                ORDER BY category"""
         ).fetchall()
@@ -258,7 +259,9 @@ def api_folders():
             FROM folders f
         """
         joins: list[str] = []
-        conditions: list[str] = []
+        # Folders the last scan could not find are kept for their metadata
+        # but never shown: their cards would open nothing.
+        conditions: list[str] = ["f.status = 'ok'"]
         params: list[object] = []
 
         if tag:
@@ -381,7 +384,7 @@ def api_folder_detail(folder_id: int):
 
         # Files
         file_rows = conn.execute(
-            """SELECT * FROM files WHERE folder_id = ?
+            """SELECT * FROM files WHERE folder_id = ? AND status = 'ok'
                ORDER BY filename""",
             (folder_id,),
         ).fetchall()
@@ -399,7 +402,8 @@ def api_folder_detail(folder_id: int):
         # Child folders (if container)
         if not folder["is_leaf"]:
             child_rows = conn.execute(
-                "SELECT * FROM folders WHERE parent_id = ? ORDER BY name",
+                "SELECT * FROM folders WHERE parent_id = ? AND status = 'ok' "
+                "ORDER BY name",
                 (folder_id,),
             ).fetchall()
             folder["children"] = [dict_from_row(c) for c in child_rows]
@@ -428,7 +432,7 @@ def api_folder_files(folder_id: int):
             return jsonify({"error": "Folder not found"}), 404
 
         file_rows = conn.execute(
-            """SELECT * FROM files WHERE folder_id = ?
+            """SELECT * FROM files WHERE folder_id = ? AND status = 'ok'
                ORDER BY filename""",
             (folder_id,),
         ).fetchall()
