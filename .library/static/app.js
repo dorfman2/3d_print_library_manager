@@ -552,8 +552,10 @@ function createFileCard(file, folder) {
   card.className = 'card';
   card.setAttribute('role', 'listitem');
   card.dataset.fileId = file.id;
+  card.dataset.folderId = folder.id;
   card.dataset.format = file.format;
   card.dataset.hash = file.content_hash || '';
+  card.dataset.sizeBytes = file.size_bytes || 0;
 
   // Thumbnail
   const thumb = document.createElement('div');
@@ -624,21 +626,48 @@ function createFileCard(file, folder) {
   });
   actions.appendChild(revealBtn);
 
-  const coverBtn = document.createElement('button');
-  coverBtn.textContent = 'Cover';
-  coverBtn.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    await api(`/api/folders/${folder.id}/cover`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_id: file.id })
-    });
-    coverBtn.textContent = '✓ Cover';
-  });
-  actions.appendChild(coverBtn);
+  // Only a file with a PNG can be a cover; others would show the folder icon.
+  if (hasPngThumbnail(file.thumbnail)) {
+    addCoverButton(actions, file.id, file.filename, folder.id);
+  }
 
   card.appendChild(actions);
   return card;
+}
+
+function hasPngThumbnail(thumbnail) {
+  return !!thumbnail && thumbnail !== '__failed__';
+}
+
+/**
+ * Add the Cover button to a file card's actions row.
+ * @param {HTMLElement} actions - The card__actions element
+ * @param {number} fileId - File to use as the cover
+ * @param {string} filename - Shown in the error toast
+ * @param {number} folderId - Folder whose cover is set
+ */
+function addCoverButton(actions, fileId, filename, folderId) {
+  if (actions.querySelector('.card__cover-btn')) return;
+  const coverBtn = document.createElement('button');
+  coverBtn.className = 'card__cover-btn';
+  coverBtn.textContent = 'Cover';
+  coverBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const result = await api(`/api/folders/${folderId}/cover`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_id: fileId })
+    });
+    if (!result || !result.cover_thumbnail) {
+      showToast(`Could not set ${filename} as the folder cover.`, true);
+      return;
+    }
+    for (const btn of document.querySelectorAll('.card__cover-btn')) {
+      btn.textContent = 'Cover';
+    }
+    coverBtn.textContent = '✓ Cover';
+  });
+  actions.appendChild(coverBtn);
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +703,9 @@ function formatSize(bytes) {
 
 const RENDERABLE_FORMATS = new Set(['stl', '3mf', 'obj']);
 const MAX_CONCURRENT_RENDERS = 3;
+// Bigger STLs are fetched whole into the tab and can stall or crash WebGL.
+// shortcut: fixed cap, no decimation; raise it or stream-decimate if users want big-part previews.
+const MAX_RENDER_BYTES = 50 * 1024 * 1024;
 let activeRenders = 0;
 const renderQueue = [];
 let webglAvailable = null;
@@ -694,8 +726,29 @@ function checkWebGL() {
   return webglAvailable;
 }
 
+/**
+ * The three.js loader for a format, or null when its script did not load.
+ * A missing loader is our problem, not the file's, so it is never stored
+ * as '__failed__'.
+ */
+function getLoaderClass(format) {
+  if (typeof THREE === 'undefined') return null;
+  if (format === 'stl') return typeof THREE.STLLoader === 'function' ? THREE.STLLoader : null;
+  if (format === 'obj') return typeof THREE.OBJLoader === 'function' ? THREE.OBJLoader : null;
+  if (format === '3mf') {
+    // The 0.147 3MFLoader unzips with the global fflate.
+    if (typeof fflate === 'undefined') return null;
+    return typeof THREE.ThreeMFLoader === 'function' ? THREE.ThreeMFLoader : null;
+  }
+  return null;
+}
+
 function renderThumbnails() {
   if (!checkWebGL()) return;
+  if (typeof THREE === 'undefined') {
+    logger.warn('three.js did not load; skipping thumbnail renders');
+    return;
+  }
 
   const cards = document.querySelectorAll('.card[data-file-id]');
   const observer = new IntersectionObserver((entries) => {
@@ -717,7 +770,18 @@ function renderThumbnails() {
     if (!RENDERABLE_FORMATS.has(format)) continue;
     if (thumb && !thumb.classList.contains('card__icon')) continue;
     // Skip if thumbnail is already cached (check data attribute)
-    if (card.dataset.thumbnailStatus === 'done' || card.dataset.thumbnailStatus === 'failed') continue;
+    if (card.dataset.thumbnailStatus) continue;
+    if (!getLoaderClass(format)) {
+      logger.warn('three.js loader missing; not rendering', { format });
+      card.dataset.thumbnailStatus = 'skipped';
+      continue;
+    }
+    if (format === 'stl' && Number(card.dataset.sizeBytes) > MAX_RENDER_BYTES) {
+      card.dataset.thumbnailStatus = 'skipped';
+      const pending = card.querySelector('.card__icon--pending');
+      if (pending) pending.classList.remove('card__icon--pending');
+      continue;
+    }
 
     observer.observe(card);
   }
@@ -777,6 +841,9 @@ function disposeObject(obj) {
 async function renderSingleThumbnail(card) {
   const fileId = parseInt(card.dataset.fileId, 10);
   const format = card.dataset.format;
+  // Only an error while parsing the file's own bytes marks it '__failed__'.
+  // Fetch, WebGL and upload errors may pass, so the file is retried later.
+  let stage = 'fetch';
 
   try {
     // Fetch raw file
@@ -785,9 +852,12 @@ async function renderSingleThumbnail(card) {
     const buffer = await resp.arrayBuffer();
 
     // Load geometry
+    const LoaderClass = getLoaderClass(format);
+    if (!LoaderClass) throw new Error(`No three.js loader for ${format}`);
+    stage = 'parse';
     let object;
     if (format === 'stl') {
-      const loader = new THREE.STLLoader();
+      const loader = new LoaderClass();
       const geometry = loader.parse(buffer);
       const material = new THREE.MeshPhongMaterial({
         color: 0x808080,
@@ -796,11 +866,11 @@ async function renderSingleThumbnail(card) {
       });
       object = new THREE.Mesh(geometry, material);
     } else if (format === 'obj') {
-      const loader = new THREE.OBJLoader();
+      const loader = new LoaderClass();
       const text = new TextDecoder().decode(buffer);
       object = loader.parse(text);
     } else if (format === '3mf') {
-      const loader = new THREE.ThreeMFLoader();
+      const loader = new LoaderClass();
       object = loader.parse(buffer);
     }
 
@@ -828,6 +898,7 @@ async function renderSingleThumbnail(card) {
     const maxDim = Math.max(size.x, size.y, size.z);
 
     if (maxDim === 0 || !isFinite(maxDim)) throw new Error('Empty or invalid geometry');
+    stage = 'render';
 
     const distance = maxDim * 1.8;
     const camera = new THREE.PerspectiveCamera(45, 1, 0.1, distance * 10);
@@ -850,6 +921,7 @@ async function renderSingleThumbnail(card) {
     scene.clear();
 
     // POST to server
+    stage = 'upload';
     const uploadResp = await api('/api/thumbnails', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -863,12 +935,19 @@ async function renderSingleThumbnail(card) {
       img.src = `/thumbnails/${uploadResp.thumbnail}`;
       img.alt = '';
       thumbDiv.appendChild(img);
+      const actions = card.querySelector('.card__actions');
+      const name = card.querySelector('.card__name');
+      if (actions && card.dataset.folderId) {
+        addCoverButton(actions, fileId, name ? name.textContent : 'this file',
+          parseInt(card.dataset.folderId, 10));
+      }
     }
     card.dataset.thumbnailStatus = 'done';
   } catch (e) {
-    logger.warn('Thumbnail render failed', { fileId, format, error: e.message });
+    logger.warn('Thumbnail render failed', { fileId, format, stage, error: e.message });
     card.dataset.thumbnailStatus = 'failed';
-    // Mark as failed so we don't retry
+    if (stage !== 'parse') return;
+    // The file itself is bad: mark it so we don't retry
     api('/api/thumbnails', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

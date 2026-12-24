@@ -227,6 +227,75 @@ def api_categories():
         conn.close()
 
 
+# A usable cover is a file whose PNG exists: not NULL, '' or '__failed__',
+# and the file was found by the last scan.
+def _has_png_sql(alias: str = "") -> str:
+    """SQL condition: the files row (optionally aliased) has a usable PNG."""
+    a = f"{alias}." if alias else ""
+    return (
+        f"{a}thumbnail IS NOT NULL AND {a}thumbnail != '' "
+        f"AND {a}thumbnail != '__failed__' AND {a}status = 'ok'"
+    )
+
+
+def folder_cover_thumbnail(conn, folder: dict) -> Optional[str]:
+    """
+    Pick the thumbnail shown on a folder card.
+
+    Order: the chosen cover file if it has a PNG, else the first PNG among
+    the folder's own files, else the first PNG in any descendant folder
+    (container folders hold no files of their own).
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open database connection.
+    folder : dict
+        Folder row with 'id' and 'cover_file_id'.
+
+    Returns
+    -------
+    Optional[str]
+        Thumbnail filename, or None to show the folder icon.
+    """
+    if folder.get("cover_file_id"):
+        row = conn.execute(
+            f"SELECT thumbnail FROM files WHERE id = ? AND {_has_png_sql()}",
+            (folder["cover_file_id"],),
+        ).fetchone()
+        if row:
+            return row["thumbnail"]
+
+    row = conn.execute(
+        f"""SELECT thumbnail FROM files
+            WHERE folder_id = ? AND {_has_png_sql()}
+            ORDER BY id LIMIT 1""",
+        (folder["id"],),
+    ).fetchone()
+    if row:
+        return row["thumbnail"]
+
+    # Descendant folders, nearest first. A child's chosen cover wins over
+    # its other files so a container shows what the user picked below it.
+    row = conn.execute(
+        f"""WITH RECURSIVE sub(id, depth) AS (
+                SELECT id, 1 FROM folders WHERE parent_id = ? AND status = 'ok'
+                UNION ALL
+                SELECT f.id, sub.depth + 1 FROM folders f
+                JOIN sub ON f.parent_id = sub.id
+                WHERE f.status = 'ok' AND sub.depth < 50
+            )
+            SELECT fi.thumbnail FROM sub
+            JOIN folders fo ON fo.id = sub.id
+            JOIN files fi ON fi.folder_id = sub.id
+            WHERE {_has_png_sql("fi")}
+            ORDER BY sub.depth, (fi.id = fo.cover_file_id) DESC, fo.path, fi.id
+            LIMIT 1""",
+        (folder["id"],),
+    ).fetchone()
+    return row["thumbnail"] if row else None
+
+
 # ---------------------------------------------------------------------------
 # API: Folders
 # ---------------------------------------------------------------------------
@@ -334,27 +403,7 @@ def api_folders():
             ).fetchall()
             folder["formats"] = [r["format"] for r in format_rows]
 
-            # Add cover thumbnail path
-            if folder["cover_file_id"]:
-                cover_row = conn.execute(
-                    "SELECT thumbnail FROM files WHERE id = ?",
-                    (folder["cover_file_id"],),
-                ).fetchone()
-                folder["cover_thumbnail"] = (
-                    cover_row["thumbnail"] if cover_row else None
-                )
-            else:
-                # Default: first file with a thumbnail
-                first_thumb = conn.execute(
-                    """SELECT thumbnail FROM files
-                       WHERE folder_id = ? AND thumbnail IS NOT NULL
-                       AND thumbnail != '__failed__'
-                       LIMIT 1""",
-                    (folder["id"],),
-                ).fetchone()
-                folder["cover_thumbnail"] = (
-                    first_thumb["thumbnail"] if first_thumb else None
-                )
+            folder["cover_thumbnail"] = folder_cover_thumbnail(conn, folder)
 
             result.append(folder)
         return jsonify(result)
@@ -558,9 +607,22 @@ def api_set_cover(folder_id: int):
             return jsonify({"error": "Missing request body"}), 400
 
         if "file_id" in data:
+            file_id = data["file_id"]
+            if not isinstance(file_id, int) or isinstance(file_id, bool):
+                return jsonify({"error": "'file_id' must be an integer"}), 400
+            file_row = conn.execute(
+                f"SELECT id FROM files WHERE id = ? AND folder_id = ? AND {_has_png_sql()}",
+                (file_id, folder_id),
+            ).fetchone()
+            if not file_row:
+                # Storing it would hide the folder's default cover behind
+                # a file that has no image to show.
+                return jsonify({
+                    "error": "File is not in this folder or has no thumbnail"
+                }), 400
             conn.execute(
                 "UPDATE folders SET cover_file_id = ?, updated_at = datetime('now') WHERE id = ?",
-                (data["file_id"], folder_id),
+                (file_id, folder_id),
             )
         elif "image_path" in data:
             conn.execute(
@@ -571,7 +633,13 @@ def api_set_cover(folder_id: int):
             return jsonify({"error": "Provide 'file_id' or 'image_path'"}), 400
 
         conn.commit()
-        return jsonify({"status": "ok"})
+        folder = dict_from_row(conn.execute(
+            "SELECT id, cover_file_id FROM folders WHERE id = ?", (folder_id,)
+        ).fetchone())
+        return jsonify({
+            "status": "ok",
+            "cover_thumbnail": folder_cover_thumbnail(conn, folder),
+        })
     finally:
         conn.close()
 

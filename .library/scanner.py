@@ -153,9 +153,39 @@ def init_db(db_path: Optional[Path] = None) -> None:
     try:
         conn.executescript(SCHEMA_SQL)
         conn.commit()
+        migrate_db(conn)
         logger.info("Database schema initialized at %s", db_path or DB_PATH)
     finally:
         conn.close()
+
+
+# Bump when adding a step to migrate_db(); stored in PRAGMA user_version.
+DB_VERSION: int = 1
+
+
+def migrate_db(conn: sqlite3.Connection) -> None:
+    """
+    Run one-time data fixes, each once per database (PRAGMA user_version).
+
+    Version 1: clear every '__failed__' thumbnail so the browser retries it.
+    Before the three.js 0.147 pin the STL/OBJ/3MF loaders 404ed and every
+    browser render was stored as a permanent failure.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open database connection.
+    """
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version < 1:
+        cur = conn.execute(
+            "UPDATE files SET thumbnail = NULL WHERE thumbnail = '__failed__'"
+        )
+        logger.info("Reset %d failed thumbnails for re-render", cur.rowcount)
+    if version < DB_VERSION:
+        # PRAGMA takes no bound parameters; DB_VERSION is a module int.
+        conn.execute(f"PRAGMA user_version = {int(DB_VERSION)}")
+    conn.commit()
 
 
 def clean_display_name(raw_name: str) -> str:
