@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from categories import categorize, clean_name
+from categories import categorize, clean_name, match_category_folder
 
 logging.basicConfig(
     level=logging.INFO,
@@ -273,6 +273,59 @@ def build_library_index(library: Path) -> set[str]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _plan_source_item(
+    item: Path,
+    library_index: set[str],
+    categories: list[dict[str, Any]],
+    library: Path,
+    category_override: Optional[str] = None,
+) -> Optional[SyncPlanItem]:
+    """
+    Build the plan entry for one Source item, or None if it is not printable.
+
+    Parameters
+    ----------
+    item : Path
+        A file or directory in the Source folder.
+    library_index : set[str]
+        Set of casefolded cleaned names already in the library.
+    categories : list[dict[str, Any]]
+        Category configuration list.
+    library : Path
+        Root path of the library.
+    category_override : Optional[str]
+        Category to use instead of keyword matching (set when the item came
+        out of a category wrapper folder).
+
+    Returns
+    -------
+    Optional[SyncPlanItem]
+        The planned move, or None for non-print loose files.
+    """
+    if item.is_file():
+        if item.suffix.lower() not in PRINT_EXTENSIONS:
+            return None
+        raw_name: str = item.stem
+        item_type: str = "file"
+    elif item.is_dir():
+        raw_name = item.name
+        item_type = "dir"
+    else:
+        return None
+
+    cleaned: str = clean_name(raw_name)
+    category: str = category_override or categorize(cleaned, categories)
+    return SyncPlanItem(
+        source_path=item,
+        raw_name=raw_name,
+        cleaned_name=cleaned,
+        category=category,
+        dest_path=_compute_dest_path(library, category, cleaned),
+        is_duplicate=cleaned.casefold() in library_index,
+        item_type=item_type,
+    )
+
+
 def collect_candidates(
     source: Path,
     library_index: set[str],
@@ -312,42 +365,30 @@ def collect_candidates(
         if item.name.startswith(".") or item.name in SKIP_DIRS:
             continue
 
-        # Skip non-print loose files
-        if item.is_file():
-            if item.suffix.lower() not in PRINT_EXTENSIONS:
+        # A folder named like a category ("11 MultiBoard") is a wrapper from
+        # an older library, not a project. File each child into that category
+        # instead of nesting the whole wrapper inside it.
+        if item.is_dir():
+            wrapper_category = match_category_folder(item.name, categories)
+            if wrapper_category is not None:
+                logger.info(
+                    "Unpacking category folder %s into %s",
+                    item.name, wrapper_category,
+                )
+                for child in sorted(item.iterdir()):
+                    if child.name.startswith(".") or child.name in SKIP_DIRS:
+                        continue
+                    plan_item = _plan_source_item(
+                        child, library_index, categories, library,
+                        category_override=wrapper_category,
+                    )
+                    if plan_item is not None:
+                        candidates.append(plan_item)
                 continue
-            # Wrap loose file in a subfolder
-            raw_name: str = item.stem
-            cleaned: str = clean_name(raw_name)
-            category: str = categorize(cleaned, categories)
-            is_dup: bool = cleaned.casefold() in library_index
-            dest: Path = _compute_dest_path(library, category, cleaned)
 
-            candidates.append(SyncPlanItem(
-                source_path=item,
-                raw_name=raw_name,
-                cleaned_name=cleaned,
-                category=category,
-                dest_path=dest,
-                is_duplicate=is_dup,
-                item_type="file",
-            ))
-        elif item.is_dir():
-            raw_name = item.name
-            cleaned = clean_name(raw_name)
-            category = categorize(cleaned, categories)
-            is_dup = cleaned.casefold() in library_index
-            dest = _compute_dest_path(library, category, cleaned)
-
-            candidates.append(SyncPlanItem(
-                source_path=item,
-                raw_name=raw_name,
-                cleaned_name=cleaned,
-                category=category,
-                dest_path=dest,
-                is_duplicate=is_dup,
-                item_type="dir",
-            ))
+        plan_item = _plan_source_item(item, library_index, categories, library)
+        if plan_item is not None:
+            candidates.append(plan_item)
 
     return candidates
 

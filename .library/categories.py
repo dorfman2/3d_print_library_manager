@@ -276,6 +276,83 @@ def categorize(name: str, categories: list[dict[str, Any]]) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Category-Folder Detection
+# ─────────────────────────────────────────────────────────────────────────────
+
+# "11 MultiBoard", "11 - MultiBoard", "3_Office": a small number, then a label.
+# The number is capped at two digits so project names such as
+# "2020 Armold Bracket" or "400 Kv Pylon" are never read as categories.
+_CATEGORY_FOLDER_PATTERN: re.Pattern[str] = re.compile(
+    r"^\s*(\d{1,2})(?:\s*[-_.]\s*|\s+)([A-Za-z].*?)\s*$"
+)
+
+
+def _normalize_label(label: str) -> str:
+    """Lowercase a label and drop everything that is not a letter or digit."""
+    return "".join(ch for ch in label.lower() if ch.isalnum())
+
+
+def split_category_folder_name(name: str) -> tuple[int, str] | None:
+    """
+    Split a category-style folder name into its number and label.
+
+    Parameters
+    ----------
+    name : str
+        A folder name such as ``"11 MultiBoard"`` or ``"9 - Tabletop"``.
+
+    Returns
+    -------
+    tuple[int, str] | None
+        ``(number, label)``, or None when the name has no 0-99 number prefix.
+    """
+    match = _CATEGORY_FOLDER_PATTERN.match(name)
+    if not match:
+        return None
+    return int(match.group(1)), match.group(2)
+
+
+def match_category_folder(
+    name: str, categories: list[dict[str, Any]]
+) -> str | None:
+    """
+    Return the configured category a folder name stands for, if any.
+
+    A folder named like a category (for example ``"11 MultiBoard"`` from an
+    older library, next to the configured ``"11 - MultiBoard"``) is a category
+    wrapper, not a project. Callers unpack its children instead of filing the
+    wrapper itself, which is what nested categories inside categories.
+
+    Parameters
+    ----------
+    name : str
+        The folder name to test.
+    categories : list[dict[str, Any]]
+        Category configuration list.
+
+    Returns
+    -------
+    str | None
+        The matching category name, or None.
+    """
+    split = split_category_folder_name(name)
+    if split is None:
+        return None
+    wanted = _normalize_label(split[1])
+    if not wanted:
+        return None
+    for cat in categories:
+        cat_name: str = cat.get("name", "")
+        if cat_name == "Uncategorized":
+            continue
+        cat_split = split_category_folder_name(cat_name)
+        cat_label = cat_split[1] if cat_split else cat_name
+        if _normalize_label(cat_label) == wanted:
+            return cat_name
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Category Configuration I/O
 # ─────────────────────────────────────────────────────────────────────────────
 
