@@ -938,3 +938,8 @@ body {
   background: var(--danger);
   color: #ffffff;
 }
+
+/* ML suggestions: setting row and the Needs review list */
+.ml-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.review-row { padding: 8px 0; border-bottom: 1px solid #e8e8e8; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.review-title { flex: 1 1 100%; font-weight: 500; }

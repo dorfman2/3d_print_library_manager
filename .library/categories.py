@@ -352,6 +352,57 @@ def match_category_folder(
     return None
 
 
+def looks_like_old_category(folder: Path) -> bool:
+    """
+    True for a folder that reads as an old, unconfigured category.
+
+    It needs a 0-99 number prefix without a dash ("9 Tabletop"), no files of
+    its own and at least two sub-folders, so a numbered project such as
+    "3 Way Valve" or a dashed sub-section ("2 - Scenery") is not matched.
+    """
+    if split_category_folder_name(folder.name) is None:
+        return False
+    if re.match(r"^\s*\d{1,2}\s+-\s+", folder.name):
+        return False
+    try:
+        entries = [
+            e for e in folder.iterdir()
+            if not e.name.startswith(".")
+            and e.name.lower() not in ("desktop.ini", "thumbs.db")
+        ]
+    except OSError:
+        return False
+    if any(e.is_file() for e in entries):
+        return False
+    return sum(1 for e in entries if e.is_dir()) >= 2
+
+
+def old_category_target(
+    folder: Path, categories: list[dict[str, Any]]
+) -> str | None:
+    """
+    Category a wrapper folder stands for, configured or not.
+
+    Returns the configured category from ``match_category_folder``; failing
+    that, a new ``"N - Label"`` name for an old category such as ``9 Tabletop``
+    when number N is not taken by a different configured category.
+    """
+    configured = match_category_folder(folder.name, categories)
+    if configured is not None:
+        return configured
+    if not looks_like_old_category(folder):
+        return None
+    split = split_category_folder_name(folder.name)
+    if split is None:
+        return None
+    number, label = split
+    for cat in categories:
+        cat_split = split_category_folder_name(cat.get("name", ""))
+        if cat_split and cat_split[0] == number:
+            return None  # number already means something else
+    return f"{number} - {label}"
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Category Configuration I/O
 # ─────────────────────────────────────────────────────────────────────────────

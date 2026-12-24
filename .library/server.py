@@ -1406,6 +1406,103 @@ def api_sync_schedule():
 
 
 # ---------------------------------------------------------------------------
+# API: ML category suggestions (optional, suggest only)
+# ---------------------------------------------------------------------------
+
+
+@app.route("/api/sync/preview-ml", methods=["POST"])
+def api_sync_preview_ml():
+    """
+    Dry-run sync that also returns ML fields and the needs-review list.
+
+    Same lock and same plan as /api/sync/preview; nothing is moved.
+    """
+    from categories import load_categories
+    from config import load_config
+    from sorter import result_to_dict, run_sync
+
+    if not _scan_lock.acquire(blocking=False):
+        return jsonify({"error": "Sync already running"}), 409
+    try:
+        cfg = load_config()
+        result = run_sync(
+            Path(cfg.get("source_folder", "")),
+            Path(cfg.get("library_folder", "")),
+            load_categories(),
+            dry_run=True,
+        )
+        return jsonify(result_to_dict(result))
+    finally:
+        _scan_lock.release()
+
+
+@app.route("/api/sync/assign", methods=["POST"])
+def api_sync_assign():
+    """
+    Move one held-back Source item into the category the user picked.
+
+    Body: {"name": "<folder or file name in Source>", "category": "<name>"}
+    """
+    from categories import load_categories
+    from config import load_config
+    from sorter import assign_item
+
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name", ""))
+    category = str(data.get("category", ""))
+
+    if not _scan_lock.acquire(blocking=False):
+        return jsonify({"error": "Sync or scan already running"}), 409
+    try:
+        cfg = load_config()
+        try:
+            item = assign_item(
+                Path(cfg.get("source_folder", "")), name, category,
+                Path(cfg.get("library_folder", "")), load_categories(),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+    finally:
+        _scan_lock.release()
+    try:
+        run_full_scan()
+    except Exception as exc:
+        logger.error("Reindex after assign failed: %s", exc)
+    return jsonify({"moved": str(item.dest_path), "category": item.category})
+
+
+@app.route("/api/ml/status", methods=["GET"])
+def api_ml_status():
+    """Report whether scikit-learn is installed, the model is trained, and the setting."""
+    import ml_categorize
+    from config import load_config
+
+    info = ml_categorize.status()
+    info["enabled"] = bool(load_config().get("ml_categorize_enabled"))
+    return jsonify(info)
+
+
+@app.route("/api/ml/train", methods=["POST"])
+def api_ml_train():
+    """Train the model on the current library (takes seconds to a minute)."""
+    import ml_categorize
+    from categories import load_categories
+    from config import load_config
+
+    if not ml_categorize.available():
+        return jsonify({"error": "scikit-learn is not installed"}), 400
+    if not _scan_lock.acquire(blocking=False):
+        return jsonify({"error": "Sync or scan already running"}), 409
+    try:
+        result = ml_categorize.train(
+            Path(load_config().get("library_folder", "")), load_categories()
+        )
+    finally:
+        _scan_lock.release()
+    return jsonify(result), (200 if result["trained"] else 400)
+
+
+# ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 

@@ -50,6 +50,7 @@ from categories import (  # noqa: E402
     categorize,
     clean_name,
     load_categories,
+    looks_like_old_category as _looks_like_old_category,
     match_category_folder,
     save_categories,
     split_category_folder_name,
@@ -101,26 +102,6 @@ def _top_categories(library: Path) -> list[Path]:
         if e.is_dir() and e.name not in SKIP_TOP_LEVEL
         and (TOP_CATEGORY_PATTERN.match(e.name) or e.name == UNCATEGORIZED)
     ]
-
-
-def _looks_like_old_category(folder: Path) -> bool:
-    """
-    True for an unmatched folder that reads as an old category.
-
-    It needs a 0-99 number prefix, no files of its own and at least two
-    sub-folders, so a numbered project such as "3 Way Valve" is not promoted.
-    """
-    if split_category_folder_name(folder.name) is None:
-        return False
-    # Old top-level categories were named "9 Tabletop"; the dashed form
-    # ("99 - OLD Deprecated", "2 - Scenery") is a sub-section inside a
-    # category and must stay where it is.
-    if re.match(r"^\s*\d{1,2}\s+-\s+", folder.name):
-        return False
-    entries = _visible_entries(folder)
-    if any(e.is_file() for e in entries):
-        return False
-    return sum(1 for e in entries if e.is_dir()) >= 2
 
 
 def move_into(source: Path, dest: Path) -> None:

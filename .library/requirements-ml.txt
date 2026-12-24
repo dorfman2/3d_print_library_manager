@@ -1,0 +1,3 @@
+# Optional: ML category suggestions (Settings -> Sync). Without it the app
+# uses keyword rules only.
+scikit-learn>=1.3
