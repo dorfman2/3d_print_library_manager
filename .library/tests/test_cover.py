@@ -124,3 +124,36 @@ def test_container_prefers_childs_chosen_cover(db, client):
     db.execute("UPDATE folders SET cover_file_id = ? WHERE id = ?", (b, leaf))
     db.commit()
     assert covers(client)["Top"] == "b.png"
+
+
+def test_self_parent_folder_does_not_hang_or_break(db, client):
+    top = add_folder(db, "/lib/Loop", is_leaf=0)
+    db.execute("UPDATE folders SET parent_id = id WHERE id = ?", (top,))
+    leaf = add_folder(db, "/lib/Loop/Leaf", parent_id=top)
+    add_file(db, leaf, "a.stl", thumbnail="a.png")
+    db.commit()
+    assert covers(client)["Loop"] == "a.png"
+    assert server.folder_cover_thumbnail(db, {"id": top, "cover_file_id": None}) == "a.png"
+
+
+def test_migrate_db_clears_self_parent(db):
+    top = add_folder(db, "/lib/Loop", is_leaf=0)
+    db.execute("UPDATE folders SET parent_id = id WHERE id = ?", (top,))
+    scanner.migrate_db(db)
+    row = db.execute("SELECT parent_id FROM folders WHERE id = ?", (top,)).fetchone()
+    assert row["parent_id"] is None
+
+
+def test_folders_endpoint_is_fast_with_5000_folders(db, client):
+    import time
+    for c in range(50):
+        cat = add_folder(db, f"/lib/c{c}", is_leaf=0)
+        for i in range(99):
+            leaf = add_folder(db, f"/lib/c{c}/m{i}", parent_id=cat)
+            add_file(db, leaf, f"f{c}_{i}.stl", thumbnail=f"t{c}_{i}.png" if i % 2 else None)
+    db.commit()
+    start = time.perf_counter()
+    resp = client.get("/api/folders")
+    elapsed = time.perf_counter() - start
+    assert resp.status_code == 200 and len(resp.get_json()) == 5000
+    assert elapsed < 2, elapsed

@@ -182,6 +182,8 @@ def migrate_db(conn: sqlite3.Connection) -> None:
             "UPDATE files SET thumbnail = NULL WHERE thumbnail = '__failed__'"
         )
         logger.info("Reset %d failed thumbnails for re-render", cur.rowcount)
+    # Idempotent: a folder can never be its own parent.
+    conn.execute("UPDATE folders SET parent_id = NULL WHERE parent_id = id")
     if version < DB_VERSION:
         # PRAGMA takes no bound parameters; DB_VERSION is a module int.
         conn.execute(f"PRAGMA user_version = {int(DB_VERSION)}")
@@ -476,7 +478,7 @@ def scan_folders(conn: sqlite3.Connection) -> dict[str, int]:
                     now,
                 ),
             )
-            if cursor.lastrowid:
+            if cursor.rowcount > 0:
                 folder_ids[synthetic_path] = cursor.lastrowid
             else:
                 row = conn.execute(
@@ -567,7 +569,9 @@ def _walk_folder(
         ),
     )
 
-    if cursor.lastrowid:
+    # lastrowid is stale after an ignored INSERT (it can be the parent's id,
+    # which made parent_id = id); trust rowcount instead.
+    if cursor.rowcount > 0:
         folder_id = cursor.lastrowid
     else:
         row = conn.execute(

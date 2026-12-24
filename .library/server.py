@@ -238,6 +238,69 @@ def _has_png_sql(alias: str = "") -> str:
     )
 
 
+class _CoverIndex:
+    """
+    Bulk version of folder_cover_thumbnail: same ordering, no per-folder SQL.
+
+    Loads every usable PNG row and the folder tree once, then answers each
+    folder from memory. Cycle-safe (visited set, depth cap 50).
+    """
+
+    def __init__(self, conn) -> None:
+        self.png_by_id: dict[int, str] = {}
+        self.first_png: dict[int, tuple[int, str]] = {}
+        for r in conn.execute(
+            f"SELECT id, folder_id, thumbnail FROM files WHERE {_has_png_sql()} "
+            "ORDER BY id"
+        ):
+            self.png_by_id[r["id"]] = r["thumbnail"]
+            self.first_png.setdefault(r["folder_id"], (r["id"], r["thumbnail"]))
+        self.children: dict[int, list[int]] = {}
+        self.path: dict[int, str] = {}
+        self.cover_file: dict[int, Optional[int]] = {}
+        for r in conn.execute(
+            "SELECT id, parent_id, path, cover_file_id FROM folders "
+            "WHERE status = 'ok'"
+        ):
+            self.path[r["id"]] = r["path"]
+            self.cover_file[r["id"]] = r["cover_file_id"]
+            if r["parent_id"] is not None:
+                self.children.setdefault(r["parent_id"], []).append(r["id"])
+
+    def cover(self, folder: dict) -> Optional[str]:
+        if folder.get("cover_file_id") in self.png_by_id:
+            return self.png_by_id[folder["cover_file_id"]]
+        own = self.first_png.get(folder["id"])
+        if own:
+            return own[1]
+        # Nearest descendants first; within a depth the folder whose chosen
+        # cover has a PNG wins, then folder path, then file id.
+        seen = {folder["id"]}
+        level = [c for c in self.children.get(folder["id"], []) if c not in seen]
+        for _depth in range(50):
+            if not level:
+                return None
+            best = None
+            for fid in level:
+                seen.add(fid)
+                cf = self.cover_file.get(fid)
+                if cf in self.png_by_id:
+                    cand = (0, self.path[fid], cf, self.png_by_id[cf])
+                elif fid in self.first_png:
+                    i, t = self.first_png[fid]
+                    cand = (1, self.path[fid], i, t)
+                else:
+                    continue
+                if best is None or cand[:3] < best[:3]:
+                    best = cand
+            if best:
+                return best[3]
+            level = [
+                c for f in level for c in self.children.get(f, []) if c not in seen
+            ]
+        return None
+
+
 def folder_cover_thumbnail(conn, folder: dict) -> Optional[str]:
     """
     Pick the thumbnail shown on a folder card.
@@ -377,34 +440,30 @@ def api_folders():
 
         rows = conn.execute(query, params).fetchall()
         result = []
+        # Bulk lookups: a handful of queries instead of several per folder.
+        counts = {
+            r["folder_id"]: r["cnt"]
+            for r in conn.execute(
+                "SELECT folder_id, COUNT(*) AS cnt FROM files GROUP BY folder_id"
+            )
+        }
+        tags_by: dict[int, list[str]] = {}
+        for r in conn.execute(
+            """SELECT ft.folder_id, t.name FROM tags t
+               JOIN folder_tags ft ON ft.tag_id = t.id"""
+        ):
+            tags_by.setdefault(r["folder_id"], []).append(r["name"])
+        formats_by: dict[int, list[str]] = {}
+        for r in conn.execute("SELECT DISTINCT folder_id, format FROM files"):
+            formats_by.setdefault(r["folder_id"], []).append(r["format"])
+        covers = _CoverIndex(conn)
         for row in rows:
             folder = dict_from_row(row)
-            # Add file count
-            count_row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM files WHERE folder_id = ?",
-                (folder["id"],),
-            ).fetchone()
-            folder["file_count"] = count_row["cnt"] if count_row else 0
-
-            # Add tags
-            tag_rows = conn.execute(
-                """SELECT t.name FROM tags t
-                   JOIN folder_tags ft ON ft.tag_id = t.id
-                   WHERE ft.folder_id = ?""",
-                (folder["id"],),
-            ).fetchall()
-            folder["tags"] = [r["name"] for r in tag_rows]
-
-            # Add format badges
-            format_rows = conn.execute(
-                """SELECT DISTINCT format FROM files
-                   WHERE folder_id = ?""",
-                (folder["id"],),
-            ).fetchall()
-            folder["formats"] = [r["format"] for r in format_rows]
-
-            folder["cover_thumbnail"] = folder_cover_thumbnail(conn, folder)
-
+            fid = folder["id"]
+            folder["file_count"] = counts.get(fid, 0)
+            folder["tags"] = tags_by.get(fid, [])
+            folder["formats"] = formats_by.get(fid, [])
+            folder["cover_thumbnail"] = covers.cover(folder)
             result.append(folder)
         return jsonify(result)
     finally:
