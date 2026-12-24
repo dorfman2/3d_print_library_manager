@@ -48,6 +48,16 @@
                 </div>
             </div>
 
+            <div class="sync-form-group" id="ml-group">
+                <label for="sync-ml">Suggest categories with machine learning</label>
+                <div class="ml-controls">
+                    <input type="checkbox" id="sync-ml">
+                    <button id="btn-ml-train" class="btn btn-small btn-secondary" onclick="trainModel()">Train on my library</button>
+                    <span id="ml-status" class="field-hint">Checking…</span>
+                </div>
+                <span class="field-hint">Off by default. Needs scikit-learn (pip install -r requirements-ml.txt). Suggestions only: uncertain items stay in the source folder until you pick a category.</span>
+            </div>
+
             <div class="sync-status-bar">
                 <span class="status-label">Status:</span>
                 <span id="sync-state" class="status-value">Idle</span>
@@ -71,6 +81,11 @@
             <div id="sync-log" class="sync-log">
                 <p class="log-placeholder">Run a preview or sync to see results here.</p>
             </div>
+        </section>
+
+        <section class="sync-review-section" id="review-section" hidden>
+            <h3>Needs review</h3>
+            <div id="review-list" class="review-list"></div>
         </section>
 
         <section class="category-editor-section">

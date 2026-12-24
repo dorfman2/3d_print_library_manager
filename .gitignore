@@ -46,6 +46,7 @@
 # Runtime config (seeded on first run; .default.json IS tracked)
 .library/config.json
 .library/categories.json
+.library/ml_model.pkl
 
 # launchd service logs
 .library/server.out.log

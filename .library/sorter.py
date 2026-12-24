@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from categories import categorize, clean_name, match_category_folder
+import ml_categorize
+from categories import categorize, clean_name, old_category_target
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,6 +59,12 @@ class SyncPlanItem:
     dest_path: Path
     is_duplicate: bool
     item_type: str  # 'dir' | 'file'
+    # Filled only when the optional ML suggestion is on (see ml_categorize)
+    confidence: Optional[float] = None
+    runner_up: Optional[str] = None
+    runner_up_confidence: Optional[float] = None
+    needs_review: bool = False
+    review_reason: str = ""
 
 
 @dataclass
@@ -279,6 +286,7 @@ def _plan_source_item(
     categories: list[dict[str, Any]],
     library: Path,
     category_override: Optional[str] = None,
+    use_ml: bool = False,
 ) -> Optional[SyncPlanItem]:
     """
     Build the plan entry for one Source item, or None if it is not printable.
@@ -296,6 +304,9 @@ def _plan_source_item(
     category_override : Optional[str]
         Category to use instead of keyword matching (set when the item came
         out of a category wrapper folder).
+    use_ml : bool
+        Ask the ML model for a second opinion (suggest only, see
+        ml_categorize.decide). Ignored with a category override.
 
     Returns
     -------
@@ -315,6 +326,20 @@ def _plan_source_item(
 
     cleaned: str = clean_name(raw_name)
     category: str = category_override or categorize(cleaned, categories)
+    ml_fields: dict[str, Any] = {}
+    if use_ml and not category_override:
+        suggestion = ml_categorize.suggest(item)
+        verdict = ml_categorize.decide(
+            category, suggestion, model_classes=ml_categorize.model_classes()
+        )
+        category = verdict["category"]
+        ml_fields = {
+            "confidence": verdict["confidence"],
+            "runner_up": verdict["runner_up"],
+            "runner_up_confidence": verdict["runner_up_confidence"],
+            "needs_review": verdict["needs_review"],
+            "review_reason": verdict["reason"],
+        }
     return SyncPlanItem(
         source_path=item,
         raw_name=raw_name,
@@ -323,6 +348,7 @@ def _plan_source_item(
         dest_path=_compute_dest_path(library, category, cleaned),
         is_duplicate=cleaned.casefold() in library_index,
         item_type=item_type,
+        **ml_fields,
     )
 
 
@@ -331,6 +357,7 @@ def collect_candidates(
     library_index: set[str],
     categories: list[dict[str, Any]],
     library: Path,
+    use_ml: bool = False,
 ) -> list[SyncPlanItem]:
     """
     Phase 3: Collect source items, clean names, categorize, and check for dupes.
@@ -349,6 +376,8 @@ def collect_candidates(
         Category configuration list.
     library : Path
         Root path of the library.
+    use_ml : bool
+        Add ML suggestions, confidence and a needs-review flag to each item.
 
     Returns
     -------
@@ -367,9 +396,11 @@ def collect_candidates(
 
         # A folder named like a category ("11 MultiBoard") is a wrapper from
         # an older library, not a project. File each child into that category
-        # instead of nesting the whole wrapper inside it.
+        # instead of nesting the whole wrapper inside it. An old category that
+        # is not configured ("9 Tabletop", number free) unpacks into a new
+        # "9 - Tabletop".
         if item.is_dir():
-            wrapper_category = match_category_folder(item.name, categories)
+            wrapper_category = old_category_target(item, categories)
             if wrapper_category is not None:
                 logger.info(
                     "Unpacking category folder %s into %s",
@@ -386,7 +417,9 @@ def collect_candidates(
                         candidates.append(plan_item)
                 continue
 
-        plan_item = _plan_source_item(item, library_index, categories, library)
+        plan_item = _plan_source_item(
+            item, library_index, categories, library, use_ml=use_ml
+        )
         if plan_item is not None:
             candidates.append(plan_item)
 
@@ -467,7 +500,8 @@ def execute_moves(
     """
     Phase 4: Execute planned moves from Source to Library.
 
-    Skips duplicates. Creates category folders on first use.
+    Skips duplicates and items flagged needs_review (they stay in Source until
+    the user picks a category). Creates category folders on first use.
     Uses unique-path collision handling (_2, _3, ...).
 
     Parameters
@@ -488,6 +522,11 @@ def execute_moves(
     for item in plan:
         if item.is_duplicate:
             logger.info("SKIP (duplicate): %s", item.cleaned_name)
+            skipped.append(item)
+            continue
+
+        if item.needs_review:
+            logger.info("HOLD (needs review): %s", item.cleaned_name)
             skipped.append(item)
             continue
 
@@ -596,6 +635,7 @@ def run_sync(
     library: Path,
     categories: list[dict[str, Any]],
     dry_run: bool = True,
+    use_ml: Optional[bool] = None,
 ) -> SyncResult:
     """
     Execute the five-phase sync pipeline.
@@ -610,6 +650,9 @@ def run_sync(
         Category configuration list.
     dry_run : bool
         If True, no files are moved/deleted — preview mode only.
+    use_ml : Optional[bool]
+        ML suggestions on/off. None reads ``ml_categorize_enabled`` from the
+        config. Off, or scikit-learn/model missing, means keyword rules only.
 
     Returns
     -------
@@ -617,6 +660,10 @@ def run_sync(
         Complete outcome of the sync operation.
     """
     result = SyncResult(dry_run=dry_run)
+    if use_ml is None:
+        from config import load_config
+        use_ml = bool(load_config().get("ml_categorize_enabled"))
+    use_ml = bool(use_ml) and ml_categorize.available()
 
     logger.info(
         "Starting sync: source=%s, library=%s, dry_run=%s",
@@ -643,7 +690,7 @@ def run_sync(
     # Phase 3: Collect and categorize candidates
     try:
         candidates: list[SyncPlanItem] = collect_candidates(
-            source, library_index, categories, library
+            source, library_index, categories, library, use_ml=use_ml
         )
     except Exception as exc:
         logger.error("Phase 3 error: %s", exc)
@@ -679,3 +726,72 @@ def run_sync(
     )
 
     return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Review helpers (used by the sync preview and the "assign" action)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def item_to_dict(item: SyncPlanItem) -> dict[str, Any]:
+    """Serialize a plan item, ML fields included, for the preview UI."""
+    return {
+        "source": str(item.source_path),
+        "raw_name": item.raw_name,
+        "cleaned_name": item.cleaned_name,
+        "category": item.category,
+        "dest": str(item.dest_path),
+        "item_type": item.item_type,
+        "is_duplicate": item.is_duplicate,
+        "confidence": item.confidence,
+        "runner_up": item.runner_up,
+        "runner_up_confidence": item.runner_up_confidence,
+        "needs_review": item.needs_review,
+        "review_reason": item.review_reason,
+    }
+
+
+def result_to_dict(result: SyncResult) -> dict[str, Any]:
+    """Serialize a SyncResult; ``needs_review`` lists the held-back items."""
+    return {
+        "dry_run": result.dry_run,
+        "zips_extracted": result.zips_extracted,
+        "zips_deleted": result.zips_deleted,
+        "moved": [item_to_dict(i) for i in result.moved],
+        "skipped": [item_to_dict(i) for i in result.skipped],
+        "needs_review": [item_to_dict(i) for i in result.skipped if i.needs_review],
+        "library_zips_cleaned": result.library_zips_cleaned,
+        "errors": result.errors,
+    }
+
+
+def assign_item(
+    source: Path,
+    name: str,
+    category: str,
+    library: Path,
+    categories: list[dict[str, Any]],
+) -> SyncPlanItem:
+    """
+    Move one top-level Source item into a category the user picked.
+
+    Raises
+    ------
+    ValueError
+        If ``name`` is not a direct child of ``source``, or ``category`` is
+        not a configured category.
+    """
+    if name != Path(name).name or name.startswith(".") or name in SKIP_DIRS:
+        raise ValueError("invalid item name")
+    if category not in {c.get("name") for c in categories}:
+        raise ValueError("unknown category")
+    item = source / name
+    if not item.exists():
+        raise ValueError("item not found in source folder")
+    plan = _plan_source_item(item, set(), categories, library, category_override=category)
+    if plan is None:
+        raise ValueError("not a printable item")
+    moved, skipped = execute_moves([plan], dry_run=False)
+    if not moved:
+        raise ValueError("move failed")
+    return moved[0]

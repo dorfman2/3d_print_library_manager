@@ -25,6 +25,7 @@ let pollInterval = null;
 async function init() {
     await loadConfig();
     await loadStatus();
+    await loadMlStatus();
     startPolling();
 }
 
@@ -40,6 +41,7 @@ async function loadConfig() {
         document.getElementById('sync-source').value = cfg.source_folder || '';
         document.getElementById('sync-library').value = cfg.library_folder || '';
         document.getElementById('sync-interval').value = cfg.sync_interval_minutes || 60;
+        document.getElementById('sync-ml').checked = !!cfg.ml_categorize_enabled;
 
         // Set schedule radio
         const radios = document.querySelectorAll('input[name="schedule"]');
@@ -68,6 +70,7 @@ async function saveConfig() {
                 library_folder: library,
                 sync_interval_minutes: interval,
                 sync_enabled: enabled,
+                ml_categorize_enabled: document.getElementById('sync-ml').checked,
             }),
         });
 
@@ -89,6 +92,7 @@ async function saveConfig() {
         }
 
         await loadStatus();
+        await loadMlStatus();
     } catch (err) {
         logger.error('Failed to save config', { error: err.message });
         appendLog('error', 'Failed to save: ' + err.message);
@@ -143,7 +147,7 @@ async function runPreview() {
     appendLog('info', 'Running preview (dry run)…');
 
     try {
-        const resp = await fetch('/api/sync/preview', { method: 'POST' });
+        const resp = await fetch('/api/sync/preview-ml', { method: 'POST' });
 
         if (resp.status === 409) {
             appendLog('warn', 'Sync is already running. Please wait.');
@@ -246,13 +250,14 @@ function renderResult(result, isDryRun) {
     if (result.moved && result.moved.length > 0) {
         for (const item of result.moved) {
             const typeTag = item.item_type === 'dir' ? '[DIR]' : '[FILE]';
-            appendLog('move', `${prefix}${typeTag} ${item.raw_name} → ${item.cleaned_name} [${item.category}]`);
+            appendLog('move', `${prefix}${typeTag} ${item.raw_name} → ${item.cleaned_name} [${item.category}]${mlNote(item)}`);
         }
     }
 
     if (result.skipped && result.skipped.length > 0) {
         for (const item of result.skipped) {
-            appendLog('skip', `${prefix}[SKIP] ${item.cleaned_name} (${item.is_duplicate ? 'duplicate' : 'error'})`);
+            const why = item.needs_review ? 'needs review' : (item.is_duplicate ? 'duplicate' : 'error');
+            appendLog('skip', `${prefix}[SKIP] ${item.cleaned_name} (${why})`);
         }
     }
 
@@ -268,12 +273,109 @@ function renderResult(result, isDryRun) {
         }
     }
 
+    renderReview(result.needs_review || []);
+
     // Summary
     const total = (result.moved || []).length + (result.skipped || []).length;
     if (total === 0 && (!result.zips_extracted || result.zips_extracted.length === 0)) {
         appendLog('info', prefix + 'Nothing to sync — source folder is empty or has no new items.');
     } else {
         appendLog('info', `${prefix}Summary: ${(result.moved || []).length} moved, ${(result.skipped || []).length} skipped, ${(result.zips_extracted || []).length} ZIPs processed.`);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ML suggestions and the Needs review list
+// ─────────────────────────────────────────────────────────────────────────────
+
+function mlNote(item) {
+    if (item.confidence === null || item.confidence === undefined) return '';
+    let note = ` (suggested, ${Math.round(item.confidence * 100)}% sure`;
+    if (item.runner_up) note += `; or ${item.runner_up} ${Math.round(item.runner_up_confidence * 100)}%`;
+    return note + ')';
+}
+
+async function loadMlStatus() {
+    const el = document.getElementById('ml-status');
+    const trainBtn = document.getElementById('btn-ml-train');
+    try {
+        const s = await (await fetch('/api/ml/status')).json();
+        document.getElementById('sync-ml').disabled = !s.available;
+        trainBtn.disabled = !s.available;
+        if (!s.available) {
+            el.textContent = 'scikit-learn is not installed.';
+        } else if (!s.trained) {
+            el.textContent = 'Not trained yet. Click "Train on my library".';
+        } else {
+            const n = Object.values(s.categories).reduce((a, b) => a + b, 0);
+            el.textContent = `Trained on ${n} projects in ${Object.keys(s.categories).length} categories.`;
+        }
+    } catch (err) {
+        el.textContent = 'Status unavailable.';
+    }
+}
+
+async function trainModel() {
+    const btn = document.getElementById('btn-ml-train');
+    btn.disabled = true;
+    document.getElementById('ml-status').textContent = 'Training…';
+    try {
+        const resp = await fetch('/api/ml/train', { method: 'POST' });
+        const r = await resp.json();
+        if (!resp.ok) appendLog('warn', 'Training failed: ' + (r.error || r.reason));
+    } catch (err) {
+        appendLog('error', 'Training failed: ' + err.message);
+    } finally {
+        btn.disabled = false;
+        await loadMlStatus();
+    }
+}
+
+function renderReview(items) {
+    const section = document.getElementById('review-section');
+    const list = document.getElementById('review-list');
+    list.textContent = '';
+    section.hidden = items.length === 0;
+    for (const item of items) {
+        const row = document.createElement('div');
+        row.className = 'review-row';
+        const title = document.createElement('div');
+        title.className = 'review-title';
+        title.textContent = `${item.cleaned_name} — ${item.review_reason}`;
+        row.appendChild(title);
+        const picks = [[item.category, item.confidence], [item.runner_up, item.runner_up_confidence]];
+        for (const [cat, conf] of picks) {
+            if (!cat) continue;
+            const b = document.createElement('button');
+            b.className = 'btn btn-small btn-secondary';
+            const pct = (conf === null || conf === undefined) ? '' : ` ${Math.round(conf * 100)}%`;
+            b.textContent = `Move to ${cat}${pct}`;
+            b.onclick = () => assignItem(item, cat, b);
+            row.appendChild(b);
+        }
+        list.appendChild(row);
+    }
+}
+
+async function assignItem(item, category, button) {
+    button.disabled = true;
+    try {
+        const resp = await fetch('/api/sync/assign', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: item.source.split(/[\\/]/).pop(), category }),
+        });
+        const r = await resp.json();
+        if (!resp.ok) {
+            appendLog('error', 'Move failed: ' + (r.error || resp.status));
+            button.disabled = false;
+            return;
+        }
+        appendLog('move', `Moved ${item.cleaned_name} → ${category}`);
+        button.closest('.review-row').remove();
+    } catch (err) {
+        appendLog('error', 'Move failed: ' + err.message);
+        button.disabled = false;
     }
 }
 

@@ -29,6 +29,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "sync_interval_minutes": 60,
     "sync_enabled": False,
     "server_port": 5050,
+    "ml_categorize_enabled": False,
 }
 
 
